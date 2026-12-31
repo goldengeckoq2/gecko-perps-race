@@ -18,6 +18,7 @@ so the race leaderboard can attribute every fill to this repo build.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -40,6 +41,8 @@ LOG_PATH = ROOT / "bot.log"
 LOOP_SECONDS = 120
 EQUITY_FRACTION_PER_ORDER = 0.20   # each order sized at 20% of equity
 ORDER_CAP_FRACTION = 0.25          # never exceed 25% of equity in one order
+TARGET_24H_VOL = 0.03
+DAILY_LOSS_LIMIT = 0.03
 EMA_FAST = 9
 EMA_SLOW = 26
 # Cap concurrent perp positions at 10. Why: the race universe currently lists
@@ -203,6 +206,49 @@ def ema(values: list[float], period: int) -> float:
     return e
 
 
+def realized_24h_vol(closes: list[float] | None) -> float | None:
+    """Root-sum-square of the latest 24 hourly log returns."""
+    if not closes or len(closes) < 25:
+        return None
+    returns = []
+    for previous, current in zip(closes[-25:-1], closes[-24:]):
+        if previous <= 0 or current <= 0:
+            return None
+        returns.append(math.log(current / previous))
+    return math.sqrt(sum(value * value for value in returns))
+
+
+def volatility_scale(closes: list[float] | None) -> float:
+    vol = realized_24h_vol(closes)
+    if vol is None:
+        return 0.5
+    if vol == 0:
+        return 1.0
+    return max(0.5, min(1.0, TARGET_24H_VOL / vol))
+
+
+def update_daily_loss_latch(
+    state: dict[str, Any], equity: float, utc_day: str | None = None
+) -> bool:
+    day = utc_day or time.strftime("%Y-%m-%d", time.gmtime())
+    if state.get("daily_loss_day") != day:
+        state["daily_loss_day"] = day
+        state["daily_equity_start"] = equity if equity > 0 else None
+        state["daily_loss_latched"] = False
+
+    start = state.get("daily_equity_start")
+    if start is None or float(start) <= 0:
+        if equity > 0:
+            state["daily_equity_start"] = equity
+            start = equity
+        else:
+            return False
+
+    if equity < float(start) * (1.0 - DAILY_LOSS_LIMIT):
+        state["daily_loss_latched"] = True
+    return bool(state.get("daily_loss_latched"))
+
+
 def perp_equity(account: dict[str, Any]) -> float:
     """Equity of the crypto_perp domain, falling back to total domain equity."""
     total = 0.0
@@ -281,6 +327,7 @@ def run_cycle(state: dict[str, Any]) -> None:
             equity = float(account.get("buying_power", 0) or 0)
         except (TypeError, ValueError):
             equity = 0.0
+    loss_latched = update_daily_loss_latch(state, equity)
 
     positions = {}
     try:
@@ -304,13 +351,16 @@ def run_cycle(state: dict[str, Any]) -> None:
         signal = momentum_signal(closes, state, equity)
         held = symbol in open_perps or symbol in positions
         if signal == "long" and not held and qty_budget > 0:
+            if loss_latched:
+                log(f"cycle: {symbol} long signal skipped, daily loss latch is active")
+                continue
             if len(open_perps) >= MAX_OPEN_PERPS:
                 log(f"cycle: {symbol} long signal skipped, {len(open_perps)} perps already open (cap {MAX_OPEN_PERPS})")
                 continue
             seq = int(state.get("seq", 0)) + 1
             state["seq"] = seq
             cid = f"mf1.{commit8()}.{seq}"
-            order = place_order(symbol, "buy", qty_budget, cid)
+            order = place_order(symbol, "buy", qty_budget * volatility_scale(closes), cid)
             if order is not None:
                 open_perps[symbol] = {"client_order_id": cid, "opened_at": time.time()}
         elif signal == "flat" and held:
@@ -340,16 +390,23 @@ def run_live(key: str | None = None) -> None:
 
 
 def selftest() -> None:
-    """Offline-safe self test. Never raises."""
+    """Offline-safe self test. Never accesses the network."""
     try:
         state = load_state()
         assert isinstance(state, dict) and "seq" in state, "state missing seq"
-        try:
-            perps = fetch_perps(api_key())
-        except Exception:  # noqa: BLE001 — offline grader path
-            print("selftest: offline, no network, state ok")
-            return
-        print(f"selftest: ok, {len(perps)} perp assets, seq={state.get('seq', 0)}, tag mf1.{commit8()}.*")
+        quiet = [100.0] * 25
+        assert volatility_scale(quiet) == 1.0, "zero-vol scale failed"
+        volatile = [100.0 * (1.01 ** i) for i in range(25)]
+        assert 0.5 < volatility_scale(volatile) < 1.0, "volatility scale failed"
+        assert volatility_scale([100.0]) == 0.5, "missing-vol floor failed"
+
+        risk: dict[str, Any] = {}
+        assert not update_daily_loss_latch(risk, 1000.0, "2026-01-01")
+        assert not update_daily_loss_latch(risk, 970.0, "2026-01-01")
+        assert update_daily_loss_latch(risk, 969.0, "2026-01-01")
+        assert update_daily_loss_latch(risk, 1000.0, "2026-01-01")
+        assert not update_daily_loss_latch(risk, 1000.0, "2026-01-02")
+        print(f"selftest: OK, state seq={state.get('seq', 0)}")
     except Exception as exc:  # noqa: BLE001
         log(f"selftest error: {type(exc).__name__}: {exc}")
-        print("selftest: offline, no network, state ok")
+        raise
